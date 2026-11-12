@@ -56,6 +56,7 @@ type decoding_error = [
   | `Unexpected_CBOR of string * string * CBOR.Simple.t
   | `Binary_decoding of string * string * string
   | `Attestation_object_decoding of string * string * string
+  | `Data_too_long of string * int * int
 ]
 
 (** The variant of errors. *)
@@ -112,7 +113,7 @@ type registration = {
   attested_credential_data : credential_data ;
   authenticator_extensions : (string * CBOR.Simple.t) list option ;
   client_extensions : (string * Yojson.Safe.t) list option ;
-  certificate : X509.Certificate.t option ;
+  certificate : (X509.Certificate.t * X509.Certificate.t list) option ;
 }
 
 (** The type for a register_response. *)

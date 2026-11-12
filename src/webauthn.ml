@@ -1,3 +1,11 @@
+let fido_oid = Asn.OID.(base 1 3 <| 6 <| 1 <| 4 <| 1 <| 45724)
+
+let fido_u2f_transport_oid =
+   Asn.OID.(fido_oid <| 2 <| 1 <| 1)
+
+let fido_gen_ce_aaguid_oid =
+  Asn.OID.(fido_oid <| 1 <| 1 <| 4)
+
 type credential_id = string
 
 type json_decoding_error = [  `Json_decoding of string * string * string ]
@@ -9,6 +17,7 @@ type decoding_error = [
   | `Unexpected_CBOR of string * string * CBOR.Simple.t
   | `Binary_decoding of string * string * string
   | `Attestation_object_decoding of string * string * string
+  | `Data_too_long of string * int * int
 ]
 
 type error = [
@@ -38,6 +47,8 @@ let pp_error ppf = function
     Fmt.pf ppf "binary decoding error in %s: %s (data: %a)" ctx msg (Ohex.pp_hexdump ()) data
   | `Attestation_object_decoding (ctx, msg, data) ->
     Fmt.pf ppf "attestation object decoding error in %s: %s (data: %s)" ctx msg data
+  | `Data_too_long (ctx, should, is) ->
+    Fmt.pf ppf "data too long in %s. Expected at most %u, got %u" ctx should is
   | `Unsupported_key_type i ->
     Fmt.pf ppf "unsupported cose key type %d" i
   | `Unsupported_algorithm i ->
@@ -117,8 +128,11 @@ let extract_array ctx = function
   | `Array b -> Ok b
   | c -> Error (`Unexpected_CBOR (ctx, "not an array", c))
 
-let extract_text ctx = function
-  | `Text s -> Ok s
+let extract_text ?(max_length=Sys.max_string_length) ctx = function
+  | `Text s ->
+    if String.length s <= max_length then
+      Ok s
+    else Error (`Data_too_long (ctx, max_length, String.length s))
   | c -> Error (`Unexpected_CBOR (ctx, "not a text", c))
 
 let cose_pubkey cbor_data =
@@ -206,9 +220,47 @@ let parse_auth_data data =
   guard (String.length rest = 0) (`Binary_decoding ("authenticator data", "leftover", rest)) >>= fun () ->
   Ok { rpid_hash ; user_present ; user_verified ; sign_count ; attested_credential_data ; extension_data }
 
+let packed_attestation_cert_acceptable ~aaguid cert =
+  (* TODO: subject *)
+  (* We don't need to check the version as ocaml-x509 only handles v3 *)
+  let exts = X509.Certificate.extensions cert in
+  (match X509.Extension.(find Basic_constraints) exts with
+   | Some (_crit, (true, _depth)) ->
+     Error (`Attestation_verification "certificate is a CA")
+   | _ -> Ok ()) >>= fun () ->
+  (match X509.Extension.(find (Unsupported fido_gen_ce_aaguid_oid)) exts with
+   | None -> Ok ()
+   | Some (true, _) ->
+     Error (`Attestation_verification "certificate fido-gen-ce-aaguid is marked critical")
+   | Some (false, aaguid') ->
+     (* TODO: I don't understand this from §8.2.1:
+        Note that an X.509 Extension encodes the DER-encoding of the value in
+        an OCTET STRING. Thus, the AAGUID MUST be wrapped in two OCTET STRINGS
+        to be valid. *)
+     if String.length aaguid' <> 16 then
+       Error (`Attestation_verification "Bad attestation AAGUID")
+     else if String.equal aaguid aaguid' then Ok ()
+     else Error (`Attestation_verification "Attestation AAGUID mismatch")) >>= fun () ->
+  let subject = X509.Certificate.subject cert in
+  (match subject with
+   | [] -> Error (`Attestation_verification "certificate has empty subject")
+   | dn :: _ ->
+     let module Dn = X509.Distinguished_name in
+     let module Rdn = Dn.Relative_distinguished_name in
+     (* we can't check PrintableString vs UTF8String *)
+     (* TODO: check ISO 3166?! *)
+     if not (Rdn.exists (function Dn.C _ -> true | _ -> false) dn) then
+       Error (`Attestation_verification "certificate subject C missing")
+     else if not (Rdn.exists (function Dn.OU ou -> String.equal (Dn.Organizational_unit_name.to_string c) "Authenticator Attestation" | _ -> false) dn) then
+       Error (`Attestation_verification "certificate OU missing or incorrect")
+     else if not (Rdn.exists (function Cn _ -> true | _ -> false) dn) then
+        Error (`Attestation_verification "certificate subject without CN")
+      else Ok ()
+  Ok ()
+
 let parse_attestation_statement fmt data =
   match fmt with
-  | "none" when data = [] -> Ok None
+  | "none" when data = [] -> Ok `None
   | "none" -> Error (`Unexpected_CBOR ("attestion statement", "format is none, map must be empty", `Map data))
   | "fido-u2f" ->
     extract_k_str "attestation statement" data "x5c" >>= extract_array "attestation statement x5c" >>= fun cert ->
@@ -221,17 +273,34 @@ let parse_attestation_statement fmt data =
           (X509.Certificate.decode_der c)
       | cs -> Error (`Attestation_object_decoding ("attestation statement x5c", "expected single certificate", String.concat "," (List.map CBOR.Simple.to_diagnostic cs)))
     end >>= fun cert ->
-    Ok (Some (cert, signature))
+    Ok (`Fido_u2f (cert, signature))
+  | "packed" ->
+    extract_k_str "attestation statement" data "alg" >>= extract_int "attestation statement alg" >>= fun alg ->
+    extract_k_str "attestation statement" data "sig" >>= extract_bytes "attestation statement sig" >>= fun signature ->
+    extract_k_str "attestation statement" data "x5c" >>= extract_array "attestation statement x5x" >>= fun cert_chain ->
+    begin match alg with
+      | -7 -> Ok ()
+      | bad_alg -> Error (`Unsupported_algorithm bad_alg)
+    end >>= fun () ->
+    List.fold_left (fun acc c ->
+        acc >>= fun acc ->
+        extract_bytes "attestation statement x5c" c >>= fun c ->
+        Result.map_error
+          (fun (`Msg m) -> `Attestation_object_decoding ("attestation statement x5c", m, String.escaped c))
+          (X509.Certificate.decode_der c) >>= fun cert ->
+        Ok (cert :: acc))
+      (Ok []) cert_chain >>= fun cert_chain ->
+    Ok (`Packed (cert_chain, signature))
   | x -> Error (`Unsupported_attestation_format x)
 
 let parse_attestation_object data =
   decode_cbor "attestation object" data >>= extract_map "attestation object" >>= fun kv ->
-  extract_k_str "attestation object" kv "fmt" >>= extract_text "attestation object fmt" >>= fun fmt ->
-  extract_k_str "attestation object" kv "authData" >>= extract_bytes "attestation object authData" >>= fun auth_data ->
+  extract_k_str "attestation object" kv "fmt" >>= extract_text "attestation object fmt" ~max_length:32 >>= fun fmt ->
+  extract_k_str "attestation object" kv "authData" >>= extract_bytes "attestation object authData" >>= fun raw_auth_data ->
   extract_k_str "attestation object" kv "attStmt" >>= extract_map "attestation object attStmt" >>= fun attestation_statement ->
-  parse_auth_data auth_data >>= fun auth_data ->
+  parse_auth_data raw_auth_data >>= fun auth_data ->
   parse_attestation_statement fmt attestation_statement >>= fun attestation_statement ->
-  Ok (auth_data, attestation_statement)
+  Ok (raw_auth_data, auth_data, attestation_statement)
 
 let of_json_or_err thing p json =
   Result.map_error
@@ -294,6 +363,14 @@ type credential_data = {
   public_key : Mirage_crypto_ec.P256.Dsa.pub ;
 }
 
+type trust_path = X509.Certificate.t * X509.Certificate.t list
+
+type attestation = [
+  | `None
+  | `Self
+  | `Attestation of trust_path
+]
+
 type registration = {
   user_present : bool ;
   user_verified : bool ;
@@ -301,7 +378,7 @@ type registration = {
   attested_credential_data : credential_data ;
   authenticator_extensions : (string * CBOR.Simple.t) list option ;
   client_extensions : (string * Yojson.Safe.t) list option ;
-  certificate : X509.Certificate.t option ;
+  attestation : attestation ;
 }
 
 type register_response = {
@@ -338,7 +415,7 @@ let register t response =
     | None ->
       Ok None
   end >>= fun client_extensions ->
-  parse_attestation_object response.attestation_object >>= fun (auth_data, attestation_statement) ->
+  parse_attestation_object response.attestation_object >>= fun (raw_auth_data, auth_data, attestation_statement) ->
   let rpid_hash =
     Digestif.SHA256.(to_raw_string (digest_string (rpid t))) in
   guard (String.equal auth_data.rpid_hash rpid_hash)
@@ -347,8 +424,8 @@ let register t response =
   Option.to_result ~none:`Missing_credential_data
     auth_data.attested_credential_data >>= fun (aaguid, credential_id, public_key) ->
   begin match attestation_statement with
-   | None -> Ok None
-   | Some (cert, signature) ->
+   | `None -> Ok `None
+   | `Fido_u2f (cert, signature) ->
      let pub_cs = Mirage_crypto_ec.P256.Dsa.pub_to_octets public_key in
      let sigdata = String.concat "" [
        "\000" ; rpid_hash ; client_data_hash ; credential_id ; pub_cs
@@ -356,8 +433,21 @@ let register t response =
      let pk = X509.Certificate.public_key cert in
      Result.map_error (function `Msg m -> `Signature_verification m)
        (X509.Public_key.verify `SHA256 ~signature pk (`Message sigdata)) >>= fun () ->
-     Ok (Some cert)
-  end >>= fun certificate ->
+     Ok (`Attestation (cert, []))
+   | `Packed ([], signature) ->
+     let sigdata = raw_auth_data ^ client_data_hash in
+     Result.map_error (function `Msg m -> `Signature_verification m)
+       (X509.Public_key.verify `SHA256 ~signature (`P256 public_key) (`Message sigdata)) >>= fun () ->
+     Ok `Self
+   | `Packed (cert :: chain, signature) ->
+     let sigdata = raw_auth_data ^ client_data_hash in
+     let pk = X509.Certificate.public_key cert in
+     Result.map_error (function `Msg m -> `Signature_verification m)
+       (X509.Public_key.verify `SHA256 ~signature pk (`Message sigdata)) >>= fun () ->
+     packed_attestation_cert_acceptable ~aaguid cert
+     Ok (`Attestation (cert, chain))
+
+  end >>= fun attestation ->
   (* check attestation cert, maybe *)
   (* check auth_data.attested_credential_data.credential_id is not registered ? *)
   let registration =
@@ -373,7 +463,7 @@ let register t response =
       attested_credential_data ;
       authenticator_extensions = auth_data.extension_data ;
       client_extensions ;
-      certificate ;
+      attestation ;
     }
   in
   Ok (challenge, registration)
