@@ -86,6 +86,9 @@ let register_view rpid user =
     fetch("/registration-challenge/", { method: "POST", body: JSON.stringify({ username: username }), headers: headers })
       .then(response => response.json())
       .then(function (challengeData) {
+        if ("error" in challengeData) {
+          return alert(challengeData.error);
+        }
         let publicKey = makePublicKey(challengeData, attestation);
         navigator.credentials.create({ publicKey })
           .then(function (credential) {

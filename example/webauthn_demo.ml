@@ -37,13 +37,15 @@ type error =
   | Caqti.Error.call_or_retrieve
   | `In_progress
   | `Unsuccesful of Webauthn.error
-  | `Unknown_challenge ]
+  | `Unknown_challenge
+  | `Invalid_username ]
 
 let pp_error ppf = function
   | #Caqti.Error.t as e -> Caqti.Error.pp ppf e
   | `In_progress -> Fmt.pf ppf "registration already in progress"
   | `Unsuccesful e -> Fmt.pf ppf "unsuccessful: %a" Webauthn.pp_error e
   | `Unknown_challenge -> Fmt.pf ppf "unknown challenge"
+  | `Invalid_username -> Fmt.pf ppf "username is not valid"
 
 let sqlite3 : (_, (_, error) Caqti_miou_unix.Pool.t) Vif.Device.device =
   let finally = Caqti_miou_unix.Pool.drain in
@@ -173,9 +175,21 @@ let register_get req _server { webauthn; _ } =
   let* () = Vif.Response.with_string req text in
   Vif.Response.respond `OK
 
+let validate_username username =
+  String.for_all (function
+      | 'a'..'z' | 'A'..'Z' | '0'..'9'
+      | '-' | '_' | '.' -> true
+      | _ -> false)
+    username
+
 let registration_challenge req server _ =
   let fn username ((module Db : Caqti_miou.CONNECTION) as db) =
     let open Result.Syntax in
+    let* () =
+      if not (validate_username username) then
+        Error `Invalid_username
+      else Ok ()
+    in
     let* id, userid, credentials =
       Db.with_transaction @@ fun () ->
       let* user = Db.find_opt Sql.User.get_by_name username in
@@ -211,6 +225,12 @@ let registration_challenge req server _ =
     match Caqti_miou_unix.Pool.use (fn username) pool with
     | Error `In_progress ->
       let* () = Vif.Response.with_json req error_jsont "registration already in progress" in
+      Vif.Response.respond `Forbidden
+    | Error `Invalid_username ->
+      let* () =
+        Fmt.kstr (Vif.Response.with_json req error_jsont)
+          "%a" pp_error `Invalid_username
+      in
       Vif.Response.respond `Forbidden
     | Error e ->
       Logs.err (fun m ->
