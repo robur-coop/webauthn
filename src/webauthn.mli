@@ -72,6 +72,7 @@ type error = [
   | `Rpid_hash_mismatch of string * string
   | `Missing_credential_data
   | `Signature_verification of string
+  | `Attestation_verification of string
 ]
 
 (** [pp_error ppf e] pretty-prints the error [e] on [ppf]. *)
@@ -105,6 +106,14 @@ type credential_data = {
   public_key : Mirage_crypto_ec.P256.Dsa.pub ;
 }
 
+type trust_path = X509.Certificate.t * X509.Certificate.t list
+
+type attestation = [
+  | `None
+  | `Self
+  | `Attestation of trust_path
+]
+
 (** The type for a registration. *)
 type registration = {
   user_present : bool ;
@@ -113,7 +122,7 @@ type registration = {
   attested_credential_data : credential_data ;
   authenticator_extensions : (string * CBOR.Simple.t) list option ;
   client_extensions : (string * Yojson.Safe.t) list option ;
-  certificate : (X509.Certificate.t * X509.Certificate.t list) option ;
+  attestation: attestation ;
 }
 
 (** The type for a register_response. *)

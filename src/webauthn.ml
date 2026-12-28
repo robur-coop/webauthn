@@ -32,6 +32,7 @@ type error = [
   | `Rpid_hash_mismatch of string * string
   | `Missing_credential_data
   | `Signature_verification of string
+  | `Attestation_verification of string
 ]
 
 let pp_error ppf = function
@@ -68,6 +69,8 @@ let pp_error ppf = function
       (Base64.encode_string should) (Base64.encode_string is)
   | `Missing_credential_data -> Fmt.string ppf "missing credential data"
   | `Signature_verification msg -> Fmt.pf ppf "signature verification failed %s" msg
+  | `Attestation_verification msg ->
+    Fmt.pf ppf "registration attestation verification failed %s" msg
 
 type t = {
   origin : string;
@@ -220,9 +223,70 @@ let parse_auth_data data =
   guard (String.length rest = 0) (`Binary_decoding ("authenticator data", "leftover", rest)) >>= fun () ->
   Ok { rpid_hash ; user_present ; user_verified ; sign_count ; attested_credential_data ; extension_data }
 
+let packed_attestation_cert_subject_acceptable subject =
+  let open Result.Syntax in
+  (* FIXME: wrong approach *)
+  match subject with
+  | [] -> Error (`Attestation_verification "certificate has empty subject")
+  | dn :: _ ->
+    let module Dn = X509.Distinguished_name in
+    let module Rdn = Dn.Relative_distinguished_name in
+    Logs.warn (fun m -> m "Checking subject DN %a" Dn.pp subject);
+    (* TODO: check ISO 3166?! *)
+    let* () =
+      let fn = function
+        | Dn.C c ->
+          (* ocaml-x509 only accepts PrintableString country names *)
+          let _ : [ `Printable ] Dn.Encoded_string.t = Dn.Country_name.encoded c in
+          true
+        | _ -> false
+      in
+      if not (Rdn.exists fn dn) then
+        Error (`Attestation_verification "certificate subject C missing or not PrintableString")
+      else Ok ()
+    in
+    let* () =
+      let fn = function
+        | Dn.O o ->
+          let o = Dn.Organization_name.encoded o in
+          Logs.err (fun m -> m "Found subject O: %s"
+                       (Dn.Encoded_string.to_string o));
+          (match Dn.Encoded_string.encoding o with
+           | `UTF8 -> true
+           | _bad_encoding -> false)
+        | _ -> false
+      in
+      if not (Rdn.exists fn dn) then
+        Error (`Attestation_verification "certificate subject O missing or not UTF8String")
+      else Ok ()
+    in
+    let* () =
+      let fn = function
+        | Dn.OU ou ->
+          let ou = Dn.Organizational_unit_name.encoded ou in
+          Dn.Encoded_string.encoding ou = `UTF8
+          && String.equal "Authenticator Attestation" (Dn.Encoded_string.to_string ou)
+        | _ -> false
+      in
+      if not (Rdn.exists fn dn) then
+        Error (`Attestation_verification "certificate subject OU missing or not UTF8String")
+      else Ok ()
+    in
+    let fn = function
+      | Dn.CN cn ->
+        let cn = Dn.Common_name.encoded cn in
+        Dn.Encoded_string.encoding cn = `UTF8
+      | _ -> false
+    in
+    if not (Rdn.exists fn dn) then
+      Error (`Attestation_verification "certificate subject CN missing")
+    else Ok ()
+
+
 let packed_attestation_cert_acceptable ~aaguid cert =
-  (* TODO: subject *)
   (* We don't need to check the version as ocaml-x509 only handles v3 *)
+  let subject = X509.Certificate.subject cert in
+  packed_attestation_cert_subject_acceptable subject >>= fun () ->
   let exts = X509.Certificate.extensions cert in
   (match X509.Extension.(find Basic_constraints) exts with
    | Some (_crit, (true, _depth)) ->
@@ -240,23 +304,7 @@ let packed_attestation_cert_acceptable ~aaguid cert =
      if String.length aaguid' <> 16 then
        Error (`Attestation_verification "Bad attestation AAGUID")
      else if String.equal aaguid aaguid' then Ok ()
-     else Error (`Attestation_verification "Attestation AAGUID mismatch")) >>= fun () ->
-  let subject = X509.Certificate.subject cert in
-  (match subject with
-   | [] -> Error (`Attestation_verification "certificate has empty subject")
-   | dn :: _ ->
-     let module Dn = X509.Distinguished_name in
-     let module Rdn = Dn.Relative_distinguished_name in
-     (* we can't check PrintableString vs UTF8String *)
-     (* TODO: check ISO 3166?! *)
-     if not (Rdn.exists (function Dn.C _ -> true | _ -> false) dn) then
-       Error (`Attestation_verification "certificate subject C missing")
-     else if not (Rdn.exists (function Dn.OU ou -> String.equal (Dn.Organizational_unit_name.to_string c) "Authenticator Attestation" | _ -> false) dn) then
-       Error (`Attestation_verification "certificate OU missing or incorrect")
-     else if not (Rdn.exists (function Cn _ -> true | _ -> false) dn) then
-        Error (`Attestation_verification "certificate subject without CN")
-      else Ok ()
-  Ok ()
+     else Error (`Attestation_verification "Attestation AAGUID mismatch"))
 
 let parse_attestation_statement fmt data =
   match fmt with
@@ -444,7 +492,7 @@ let register t response =
      let pk = X509.Certificate.public_key cert in
      Result.map_error (function `Msg m -> `Signature_verification m)
        (X509.Public_key.verify `SHA256 ~signature pk (`Message sigdata)) >>= fun () ->
-     packed_attestation_cert_acceptable ~aaguid cert
+     packed_attestation_cert_acceptable ~aaguid cert >>= fun () ->
      Ok (`Attestation (cert, chain))
 
   end >>= fun attestation ->
@@ -529,9 +577,6 @@ let authenticate' t public_key ~authenticator_data ~client_data_json ~signature 
 
 let authenticate t public_key { authenticator_data; client_data_json; signature; user_handle=_ }  =
   authenticate' t public_key ~authenticator_data ~client_data_json ~signature
-
-let fido_u2f_transport_oid =
-  Asn.OID.(base 1 3 <| 6 <| 1 <| 4 <| 1 <| 45724 <| 2 <| 1 <| 1)
 
 type transport = [
   | `Bluetooth_classic
