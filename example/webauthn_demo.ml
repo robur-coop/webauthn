@@ -166,7 +166,7 @@ let main req server _env =
     Vif.Response.respond `Internal_server_error
 
 let register_get req _server { webauthn; _ } =
-  let random_username = "reynir" in
+  let random_username = "test" in
   let text = Template.register_view (Webauthn.rpid webauthn) random_username in
   let open Vif.Response.Syntax in
   let* () = Vif.Response.add ~field:"content-type" "text/html; charset=utf-8" in
