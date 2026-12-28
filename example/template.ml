@@ -39,9 +39,15 @@ let overview notes authenticated_as users =
            let credentials =
              List.map (Base64.encode_string ~pad:false ~alphabet:Base64.uri_safe_alphabet) credentials
            in
+           let credentials =
+             "<ul>" ::
+             List.map (Printf.sprintf "<li>%s</li>") credentials
+             @ [ "</ul>" ]
+             |> String.concat ""
+           in
            Printf.sprintf
-             {|<li><form action="/authenticate" method="post" enctype="multipart/form-data"><input name="username" type="hidden" value=%S/>%S <button type="submit">authenticate</button> (%s)</form></li>|}
-             username username (String.concat ", " credentials))
+             {|<li><form action="/authenticate" method="post" enctype="multipart/form-data"><input name="username" type="hidden" value=%S/>%S <button type="submit">authenticate</button></form>%s</li>|}
+             username username credentials)
          users
        @ [ "</ul>" ])
   in
