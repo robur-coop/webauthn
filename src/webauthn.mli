@@ -42,6 +42,9 @@ val create : string -> (t, string) result
     currently unsupported. *)
 val rpid : t -> string
 
+(** [origin t] is the origin as used in [create origin_string] *)
+val origin : t -> string
+
 (** The type os json decoding errors: context, message, and data. *)
 type json_decoding_error = [ `Json_decoding of string * string * string ]
 
@@ -113,7 +116,10 @@ type registration = {
 }
 
 (** The type for a register_response. *)
-type register_response
+type register_response = {
+  attestation_object : string; (** After base64 decode *)
+  client_data_json : string; (** After base64 decode *)
+}
 
 (** [register_response_of_string s] decodes the json encoded response
     (consisting of a JSON dictionary with an attestationObject and
@@ -157,6 +163,18 @@ val authenticate_response_of_string : string ->
     public key corresponding to the credential id returned by the client web
     browser. *)
 val authenticate : t -> Mirage_crypto_ec.P256.Dsa.pub -> authenticate_response ->
+  (challenge * authentication, [> error]) result
+
+(** [authenticate' t public_key ~authenticator_data ~client_data_json ~signature]
+    authenticates using the base64 decoded [authenticator_data],
+    [client_data_json] and [signature] from the fields
+    {v authenticatorData v}, {v clientDataJSON v} and {v signature v} from the
+    response field of the assertion object. If the signature is valid for
+    [public_key] the signed challenge is returned with the authentication. The
+    caller is responsible for verifying the challenge is valid for the public
+    key FIXME FIXME FIXME. *)
+val authenticate' : t -> Mirage_crypto_ec.P256.Dsa.pub ->
+  authenticator_data:string -> client_data_json:string -> signature:string ->
   (challenge * authentication, [> error]) result
 
 (** The type of FIDO U2F transports. *)
