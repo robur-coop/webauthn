@@ -1,18 +1,15 @@
 let page s b =
   Printf.sprintf {|
+  <!DOCTYPE html>
   <html>
     <head>
       <title>WebAuthn Demo</title>
-      <script type="text/javascript" src="/static/base64.js"></script>
       <script>
       function bufferEncode(value) {
-        return base64js.fromByteArray(value)
-               .replace(/\+/g, "-")
-               .replace(/\//g, "_")
-               .replace(/=/g, "");
+        return value.toBase64({alphabet: "base64url"});
       }
       function bufferDecode(value) {
-        return base64js.toByteArray(value);
+        return Uint8Array.fromBase64(value, {alphabet: "base64url"});
       }
       </script>
       <script>%s</script>
@@ -21,7 +18,10 @@ let page s b =
 let overview notes authenticated_as users =
   let authenticated_as =
     match authenticated_as with
-    | None -> "<h2>Not authenticated</h2>"
+    | None ->
+      "<h2>Not authenticated</h2>
+      <form action='/authenticate' method='post' enctype='multipart/form-data'>\
+      <input name='username' /><button type='submit'>authenticate</button></form>"
     | Some user -> Printf.sprintf {|<h2>Authenticated as %s</h2>
 <form action="/logout" method="post"><input type="submit" value="Log out"/></form>
 |} user
@@ -32,19 +32,22 @@ let overview notes authenticated_as users =
 |}
   and users =
     String.concat ""
-      ("<h2>Users</h2><ul>" ::
-       List.map (fun (username, id, credentials) ->
+      ("<h2>Users</h2>
+      <p>For demonstration purposes the usernames and credential IDs are displayed below.
+      Don't do this in production.</p><ul>" ::
+       List.map (fun (username, credentials) ->
            let credentials =
              List.map (Base64.encode_string ~pad:false ~alphabet:Base64.uri_safe_alphabet) credentials
            in
-           Printf.sprintf "<li>%S [<a href=\"/authenticate/%s\">authenticate</a>] (%s)</li>"
-             username id (String.concat ", " credentials))
+           Printf.sprintf
+             {|<li><form action="/authenticate" method="post" enctype="multipart/form-data"><input name="username" type="hidden" value=%S/>%S <button type="submit">authenticate</button> (%s)</form></li>|}
+             username username (String.concat ", " credentials))
          users
        @ [ "</ul>" ])
   in
   page "" (String.concat "" (notes @ [authenticated_as;links;users]))
 
-let register_view origin user =
+let register_view rpid user =
   let script = Printf.sprintf {|
   function makePublicKey(challengeData, attestation) {
     let challenge = bufferDecode(challengeData.challenge);
@@ -72,7 +75,9 @@ let register_view origin user =
     };
   }
   function do_register(username, attestation) {
-    fetch("/registration-challenge/"+username)
+    let headers = new Headers();
+    headers.append("Content-Type", "application/json");
+    fetch("/registration-challenge/", { method: "POST", body: JSON.stringify({ username: username }), headers: headers })
       .then(response => response.json())
       .then(function (challengeData) {
         let publicKey = makePublicKey(challengeData, attestation);
@@ -84,13 +89,14 @@ let register_view origin user =
 
             let body =
               JSON.stringify({
+                userID: challengeData.user.id,
                 attestationObject: bufferEncode(attestationObject),
                 clientDataJSON: bufferEncode(clientDataJSON),
               });
 
             let headers = {'Content-type': "application/json; charset=utf-8"};
 
-            let request = new Request('/register_finish/'+challengeData.user.id, { method: 'POST', body: body, headers: headers } );
+            let request = new Request('/registration-finish/', { method: 'POST', body: body, headers: headers } );
             fetch(request)
             .then(function (response) {
               if (!response.ok && response.status != 403) {
@@ -118,7 +124,7 @@ let register_view origin user =
     let attestation = document.getElementById("attestation").value;
     return do_register(username, attestation);
   }
-|} origin
+|} rpid
   and body =
     Printf.sprintf {|
       <p>Welcome.</p>
@@ -150,38 +156,47 @@ let authenticate_view challenge credentials user =
         let signature = new Uint8Array(assertion.response.signature);
         let userHandle = assertion.response.userHandle ? new Uint8Array(assertion.response.userHandle) : null;
 
+        let username = %S
         let body =
           JSON.stringify({
-            authenticatorData: bufferEncode(authenticatorData),
-            clientDataJSON: bufferEncode(clientDataJSON),
-            signature: bufferEncode(signature),
-            userHandle: userHandle ? bufferEncode(userHandle) : null,
-           });
+            assertion: assertion.toJSON(),
+            username: username
+          });
 
         let headers = {'Content-type': "application/json; charset=utf-8"};
-        let username = window.location.pathname.substring("/authenticate/".length);
-        let request = new Request('/authenticate_finish/'+assertion.id+'/'+username, { method: 'POST', body: body, headers: headers } );
+        let request = new Request('/authenticate-finish/', { method: 'POST', body: body, headers: headers } );
         fetch(request)
         .then(function (response) {
+          if (response.status === 403) {
+            alert("Failed to authenticate :(");
+            window.location = "/";
+            return
+          }
           if (!response.ok) {
             alert("bad response: " + response.status);
             window.location = "/";
             return
           };
-          response.json().then(function (success) {
-            alert(success ? "Successfully authenticated!" : "Failed to authenticate :(");
-            window.location = "/";
-          });
+          // TODO: Display warning from json
+          alert("Successfully authenticated!");
+          window.location = "/";
         });
       }).catch(function (err) {
-        alert("exception: " + err);
-        window.location = "/";
+        /* TODO: more complete error handling */
+        if (err instanceof DOMException && err.name === "NotAllowedError") {
+          alert("try again later");
+          window.location = "/";
+        } else {
+          alert("exception: " + err);
+          window.location = "/";
+        }
       });
     |} challenge
        (Yojson.to_string (`List
          (List.map (fun credential_id ->
             (`Assoc ["id", `String credential_id; "type", `String "public-key"]))
           credentials)))
+       user
   and body =
     Printf.sprintf {|
       <p>Touch your token to authenticate as %S.</p>

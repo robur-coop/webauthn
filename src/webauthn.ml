@@ -286,6 +286,7 @@ let create origin =
   | _ ->  Error ("invalid origin " ^ origin)
 
 let rpid t = Domain_name.to_string t.rpid
+let origin t = t.origin
 
 type credential_data = {
   aaguid : string ;
@@ -389,19 +390,19 @@ type authenticate_response = {
   authenticator_data : base64url_string [@key "authenticatorData"];
   client_data_json : base64url_string [@key "clientDataJSON"];
   signature : base64url_string ;
-  userHandle : base64url_string option ;
+  user_handle : base64url_string option ;
 } [@@deriving of_yojson { strict = false }]
 
 let authenticate_response_of_string =
   of_json "authenticate response" authenticate_response_of_yojson
 
-let authenticate t public_key response =
+let authenticate' t public_key ~authenticator_data ~client_data_json ~signature =
   let client_data_hash =
-    Digestif.SHA256.(to_raw_string (digest_string response.client_data_json))
+    Digestif.SHA256.(to_raw_string (digest_string client_data_json))
   in
-  begin try Ok (Yojson.Safe.from_string response.client_data_json)
+  begin try Ok (Yojson.Safe.from_string client_data_json)
     with Yojson.Json_error msg ->
-      Error (`Json_decoding ("clientDataJSON", msg, response.client_data_json))
+      Error (`Json_decoding ("clientDataJSON", msg, client_data_json))
   end >>= fun client_data ->
   json_get "type" client_data >>= json_string "type" >>=
   (function
@@ -420,12 +421,11 @@ let authenticate t public_key response =
     | None ->
       Ok None
   end >>= fun client_extensions ->
-  parse_auth_data response.authenticator_data >>= fun auth_data ->
+  parse_auth_data authenticator_data >>= fun auth_data ->
   let rpid_hash = Digestif.SHA256.(to_raw_string (digest_string (rpid t))) in
   guard (String.equal auth_data.rpid_hash rpid_hash)
     (`Rpid_hash_mismatch (rpid_hash, auth_data.rpid_hash)) >>= fun () ->
-  let sigdata =  response.authenticator_data ^ client_data_hash
-  and signature = response.signature in
+  let sigdata =  authenticator_data ^ client_data_hash in
   Result.map_error (function `Msg m -> `Signature_verification m)
     (X509.Public_key.verify `SHA256 ~signature (`P256 public_key) (`Message sigdata)) >>= fun () ->
   let authentication = {
@@ -436,6 +436,9 @@ let authenticate t public_key response =
     client_extensions ;
   } in
   Ok (challenge, authentication)
+
+let authenticate t public_key { authenticator_data; client_data_json; signature; user_handle=_ }  =
+  authenticate' t public_key ~authenticator_data ~client_data_json ~signature
 
 let fido_u2f_transport_oid =
   Asn.OID.(base 1 3 <| 6 <| 1 <| 4 <| 1 <| 45724 <| 2 <| 1 <| 1)
