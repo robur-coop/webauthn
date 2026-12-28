@@ -377,9 +377,10 @@ let authenticate_finish req server { webauthn; pk; challenge_lifetime; _ } =
       | Some v -> Ok v
     in
     let* () =
+      (* §7.2 step 6: verify the userHandle if present *)
       if Option.fold ~none:true ~some:(String.equal user_uid) user_handle then
         Ok ()
-      else Error `Unknown_challenge (* ?!? *)
+      else Error `Unknown_challenge
     in
     let* chal, auth =
       Webauthn.authenticate' webauthn c.pubkey
