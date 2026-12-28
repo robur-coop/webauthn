@@ -390,10 +390,7 @@ let authenticate_finish req server { webauthn; pk; challenge_lifetime; _ } =
     let* r = Db.find_opt Sql.Credential.lookup (username, id) in
     let* user_uid, c =
       match r with
-      | None ->
-        (* TODO: call authenticate' with dummy key? *)
-        (* FIXME: not as descriptive error *)
-        Error `Unknown_challenge
+      | None -> Error `Unknown_challenge
       | Some v -> Ok v
     in
     let* () =
