@@ -69,6 +69,32 @@ let sqlite3 : (_, (_, error) Caqti_miou_unix.Pool.t) Vif.Device.device =
   let$ () = Caqti_miou_unix.Pool.use fn pool in
   pool
 
+let now () =
+  let now = Unix.gettimeofday () in
+  Float.to_int now
+
+let expiry_job : (_, unit Miou.t) Vif.Device.device =
+  let rec job challenge_lifetime pool =
+    let expire_since = now () - challenge_lifetime in
+    let fn (module Db : Caqti_miou.CONNECTION) =
+      let open Result.Syntax in
+      let* () = Db.exec Sql.Authentication_challenge.expire expire_since in
+      Db.exec Sql.Registration_challenge.expire expire_since
+    in
+    let () =
+      match Caqti_miou_unix.Pool.use fn pool with
+      | Error e -> Logs.warn (fun m -> m "expiry_job: %a" pp_error e)
+      | Ok () -> ()
+    in
+    Miou_unix.sleep 300.;
+    job challenge_lifetime pool
+  in
+  let finally = Miou.cancel in
+  Vif.Device.v ~name:"expiry-job" ~finally [ Vif.Device.value sqlite3 ]
+  @@ fun pool (_server, env) ->
+  Miou.async @@ fun () ->
+  job env.challenge_lifetime pool
+
 type form =
   { username : string
   ; attestation : [ `Direct | `Indirect | `None ] }
@@ -116,10 +142,6 @@ let registration_challenge_jsont =
   |> Object.mem "user" user ~enc:(fun (~challenge:_, ~user, ~excludeCredentials:_) -> user)
   |> Object.mem "excludeCredentials" (list b64) ~enc:(fun (~challenge:_, ~user:_, ~excludeCredentials) -> excludeCredentials)
   |> Object.finish
-
-let now () =
-  let now = Unix.gettimeofday () in
-  Float.to_int now
 
 let rec gen ((module Db : Caqti_miou.CONNECTION) as db) =
   let user_uid = Mirage_crypto_rng.generate 16 in
@@ -576,7 +598,7 @@ let main port host origin database_uri challenge_lifetime =
     let env = { webauthn; pk = Jws.Pk.of_private_key_exn (`P256 private_key)
               ; database_uri; sw; challenge_lifetime } in
     let middlewares = Vif.Middlewares.[ authenticated_as ] in
-    let devices = Vif.Devices.[ sqlite3 ] in
+    let devices = Vif.Devices.[ sqlite3; expiry_job ] in
     Vif.run ~cfg ~middlewares ~devices routes env
 
 open Cmdliner
